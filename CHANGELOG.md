@@ -8,7 +8,11 @@
   repeated id refuses, sending nothing) and the duplicates come back as they
   were in `before`; after the merge each duplicate is read again: `merged:
   true` only when Apollo answered `Successfully Merged` and every duplicate is
-  gone, otherwise `merged: "unknown"` with a fixed note.
+  gone, otherwise `merged: "unknown"` with a fixed note. A contact synced to
+  a CRM is refused (`salesforce_id`, `salesforce_contact_id`,
+  `salesforce_lead_id` or `hubspot_vid` set, or any of them left out), since a
+  merge can delete its record and activity in the CRM; merges run one at a
+  time in the process.
 - Gateway: new tool `finish_contacts_in_sequence` (`write`): `finish` or
   `stop` up to 100 contacts in one sequence. The mode that removes contacts
   from a sequence, and their progress with it, is not offered.

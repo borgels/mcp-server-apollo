@@ -1122,7 +1122,7 @@ export const GATEWAY_TOOLS: readonly GatewayTool[] = [
     name: 'merge_contacts',
     title: 'Merge duplicate contacts',
     description:
-      'Merge up to 10 duplicate contacts into one contact that is kept. The kept contact keeps its own values and fills its empty fields from the duplicates, and gets their emails, phones, lists, sequences, tasks, notes, calls and activity; Apollo then deletes the duplicates for good, and their ids stop working. This cannot be undone, and with deletion sync to a CRM on, the duplicates may be deleted there too. Every contact is read first (the answer gives the duplicates as they were, in before), and the duplicates are read again after: merged is true only when Apollo no longer finds them, otherwise "unknown". Needs an admin key.',
+      'Merge up to 10 duplicate contacts into one contact that is kept. The kept contact keeps its own values and fills its empty fields from the duplicates, and gets their emails, phones, lists, sequences, tasks, notes, calls and activity; Apollo then deletes the duplicates for good, and their ids stop working. This cannot be undone. A contact synced to a CRM (Salesforce or HubSpot) is refused, because the merge can delete its record and activity there: merge those in Apollo or in the CRM itself. Every contact is read first (the answer gives the duplicates as they were, in before), and the duplicates are read again after: merged is true only when Apollo no longer finds them, otherwise "unknown". Needs an admin key.',
     riskLevel: 'destructive',
     summary: 'Contact merge: see merged for the outcome.',
     upstream: [get('/api/v1/contacts/{contact_id}'), post('/api/v1/duplicate_contacts/merge')],
@@ -1136,32 +1136,54 @@ export const GATEWAY_TOOLS: readonly GatewayTool[] = [
       if (new Set([keep, ...duplicates]).size !== duplicates.length + 1) {
         throw new Error('Each contact may be named once, and the kept contact is not one of the duplicates.');
       }
-      // Every contact must be there, with the id asked for; the duplicates as they were go back in before.
-      const before: Json[] = [];
-      for (const contactId of [keep, ...duplicates]) {
-        const contact = one(await client.get(`/api/v1/contacts/${encodePathParam(contactId, 'contactId')}`), 'contact', CONTACT).contact;
-        if (asObject(contact)?.id !== contactId) {
-          throw new Error('Apollo did not answer with one of the contacts, so nothing was merged.');
+      return serialisedMerge(async () => {
+        // Every contact must be there, with the id asked for, and not synced to a CRM; the duplicates as they were go
+        // back in before.
+        const before: Json[] = [];
+        for (const contactId of [keep, ...duplicates]) {
+          const raw = asObject(asObject(await client.get(`/api/v1/contacts/${encodePathParam(contactId, 'contactId')}`))?.contact);
+          if (raw?.id !== contactId) {
+            throw new Error('Apollo did not answer with one of the contacts, so nothing was merged.');
+          }
+          if (!CRM_FIELDS.every(field => Object.hasOwn(raw, field) && (raw[field] === null || raw[field] === ''))) {
+            throw new Error(
+              'Refused: a contact is synced to a CRM, or Apollo does not say that it is not, and a merge can delete its record and activity there. Merge it in Apollo or in the CRM. Nothing was merged.',
+            );
+          }
+          if (contactId !== keep) before.push(pick(raw, CONTACT));
         }
-        if (contactId !== keep) before.push(contact as Json);
-      }
-      const answer = asObject(
-        await client.post('/api/v1/duplicate_contacts/merge', {
-          contacts: [{ master_contact_id: keep, duplicate_contact_ids: duplicates }],
-        }),
-      );
-      if (answer?.message !== 'Successfully Merged') {
-        return { merged: 'unknown', keepContactId: keep, before, note: MERGE_UNKNOWN };
-      }
-      for (const contactId of duplicates) {
-        if (!(await contactGone(client, contactId))) {
+        const answer = asObject(
+          await client.post('/api/v1/duplicate_contacts/merge', {
+            contacts: [{ master_contact_id: keep, duplicate_contact_ids: duplicates }],
+          }),
+        );
+        if (answer?.message !== 'Successfully Merged') {
           return { merged: 'unknown', keepContactId: keep, before, note: MERGE_UNKNOWN };
         }
-      }
-      return { merged: true, keepContactId: keep, deletedContactIds: duplicates, before };
+        for (const contactId of duplicates) {
+          if (!(await contactGone(client, contactId))) {
+            return { merged: 'unknown', keepContactId: keep, before, note: MERGE_UNKNOWN };
+          }
+        }
+        return { merged: true, keepContactId: keep, deletedContactIds: duplicates, before };
+      });
     },
   },
 ];
+
+/**
+ * The fields by which Apollo marks a contact as synced to a CRM. Each must be given, and null or empty, for every
+ * contact of a merge: a merge can delete a synced duplicate's record, and the activity on it, in the CRM.
+ */
+const CRM_FIELDS = ['salesforce_id', 'salesforce_contact_id', 'salesforce_lead_id', 'hubspot_vid'] as const;
+
+/** Merges run one at a time in this process: Apollo warns that merges running together on a contact can lose data. */
+let mergeQueue: Promise<unknown> = Promise.resolve();
+function serialisedMerge<T>(work: () => Promise<T>): Promise<T> {
+  const run = mergeQueue.catch(() => undefined).then(work);
+  mergeQueue = run.catch(() => undefined);
+  return run;
+}
 
 /** The outcome of a merge is not shown; our own fixed note. */
 export const MERGE_UNKNOWN =

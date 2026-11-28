@@ -292,7 +292,7 @@ describe('requests', () => {
     for (const tool of apolloToolCatalog) {
       const { seen, fetchImpl } = recording(request =>
         request.method === 'GET' && request.path.startsWith('/api/v1/contacts/')
-          ? { contact: { id: request.path.split('/').pop() } }
+          ? { contact: { id: request.path.split('/').pop(), salesforce_id: null, salesforce_contact_id: null, salesforce_lead_id: null, hubspot_vid: null } }
           : request.path.endsWith('/duplicate_contacts/merge')
             ? { message: 'Successfully Merged' }
             : { matches: [{ id: ID }] },
@@ -315,7 +315,8 @@ describe('merging duplicate contacts and finishing contacts in a sequence', () =
   const notFound = () => new Response(JSON.stringify({ error: 'not found' }), { status: 404, headers: { 'content-type': 'application/json' } });
 
   /** An Apollo where both contacts exist until a merge, then the duplicate is gone (404). */
-  function apollo(options: { mergeMessage?: string; dupAfter?: 'gone' | 'deleted' | 'still' | 'missing' } = {}) {
+  const NOT_SYNCED = { salesforce_id: null, salesforce_contact_id: null, salesforce_lead_id: null, hubspot_vid: null };
+  function apollo(options: { mergeMessage?: string; dupAfter?: 'gone' | 'deleted' | 'still' | 'missing'; dupExtra?: Record<string, unknown>; dupWithout?: string } = {}) {
     let merged = false;
     const seen: Array<{ method: string; path: string; query: URLSearchParams; body: unknown }> = [];
     const fetchImpl: typeof fetch = async (url, init) => {
@@ -335,7 +336,10 @@ describe('merging duplicate contacts and finishing contacts in a sequence', () =
           if (after === 'gone') return notFound();
           return json({ contact: { id: DUP, first_name: 'Jane', deleted: after === 'deleted' } });
         }
-        return json({ contact: { id: contactId, first_name: 'Jane', email: 'jane@example.com' } });
+        const contact: Record<string, unknown> = { id: contactId, first_name: 'Jane', email: 'jane@example.com', ...NOT_SYNCED };
+        if (contactId === DUP) Object.assign(contact, options.dupExtra ?? {});
+        if (contactId === DUP && options.dupWithout) delete contact[options.dupWithout];
+        return json({ contact });
       }
       if (parsed.pathname.endsWith('/remove_or_stop_contact_ids')) return json({ contacts: [{ id: ID }], num_contacts: 1 });
       return notFound();
@@ -358,6 +362,27 @@ describe('merging duplicate contacts and finishing contacts in a sequence', () =
     // A duplicate Apollo marks deleted counts as gone too.
     const marked = apollo({ dupAfter: 'deleted' });
     expect((await gateway(marked.fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] })).structuredContent).toMatchObject({ merged: true });
+  });
+
+  it('refuses, and merges nothing, when a contact is synced to a CRM or does not say', async () => {
+    const cases = [
+      { dupExtra: { salesforce_id: '0031x000004AbCd' } },
+      { dupExtra: { salesforce_contact_id: '0031x000004AbCd' } },
+      { dupExtra: { salesforce_lead_id: '00Q1x000004AbCd' } },
+      { dupExtra: { hubspot_vid: '12345' } },
+      { dupWithout: 'hubspot_vid' },
+      { dupWithout: 'salesforce_id' },
+    ];
+    for (const options of cases) {
+      const { seen, fetchImpl } = apollo(options);
+      expect((await gateway(fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] })).isError, JSON.stringify(options)).toBe(true);
+      expect(seen.some(r => r.path.endsWith('/merge'))).toBe(false);
+    }
+    // The CRM fields are only checked, never passed on in before.
+    const ok = apollo({ dupExtra: { salesforce_id: '' } });
+    const result = await gateway(ok.fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] });
+    expect(result.structuredContent).toMatchObject({ merged: true });
+    expect(JSON.stringify((result.structuredContent as { before: unknown }).before)).not.toContain('hubspot_vid');
   });
 
   it('says unknown when the duplicate is still there or the answer does not say merged', async () => {
