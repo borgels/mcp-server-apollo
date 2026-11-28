@@ -59,17 +59,23 @@ describe('catalog', () => {
       'create_task',
       'complete_task',
       'add_contacts_to_sequence',
+      'finish_contacts_in_sequence',
     ]);
-    expect(apolloToolCatalog.some(tool => tool.riskLevel === 'destructive')).toBe(false);
+    expect(apolloToolCatalog.filter(tool => tool.riskLevel === 'destructive').map(tool => tool.name)).toEqual(['merge_contacts']);
     for (const tool of apolloToolCatalog) {
       for (const operation of tool.upstream) expect(operation.path, tool.name).toMatch(/^\/api\/v1\//);
       expect(tool.enabledByDefault).toBe(tool.riskLevel === 'read');
     }
   });
 
-  it('has no phone reveal, webhook, deletion or user management', () => {
+  it('has no phone reveal, webhook, DELETE request or user management, and only the merge deletes', () => {
     const text = JSON.stringify(apolloToolCatalog);
-    expect(text).not.toMatch(/webhook|revealPhone|delete|DELETE/i);
+    expect(text).not.toMatch(/webhook|revealPhone/i);
+    expect(apolloToolCatalog.flatMap(tool => tool.upstream).some(op => (op.method as string) === 'DELETE')).toBe(false);
+    expect(JSON.stringify(apolloToolCatalog.filter(tool => tool.name !== 'merge_contacts'))).not.toMatch(/delete/i);
+    // Removing contacts from a sequence (and with them their progress) is not offered.
+    const finish = apolloToolCatalog.find(tool => tool.name === 'finish_contacts_in_sequence')!;
+    expect(JSON.stringify(finish.inputSchema)).not.toContain('"remove"');
     expect(apolloToolCatalog.map(tool => tool.name)).not.toContain('webhook_result');
   });
 
@@ -279,10 +285,18 @@ describe('requests', () => {
       create_task: { userId: 'u1', contactId: ID, type: 'action_item', dueAt: '2026-12-01T09:00:00Z' },
       complete_task: { taskId: ID },
       add_contacts_to_sequence: { sequenceId: SEQ, contactIds: [ID], emailAccountId: 'm1' },
+      finish_contacts_in_sequence: { sequenceId: SEQ, contactIds: [ID], mode: 'finish' },
+      merge_contacts: { keepContactId: ID, duplicateContactIds: [SEQ] },
     };
     expect(Object.keys(samples).sort()).toEqual(apolloToolCatalog.map(tool => tool.name).sort());
     for (const tool of apolloToolCatalog) {
-      const { seen, fetchImpl } = recording(() => ({ matches: [{ id: ID }] }));
+      const { seen, fetchImpl } = recording(request =>
+        request.method === 'GET' && request.path.startsWith('/api/v1/contacts/')
+          ? { contact: { id: request.path.split('/').pop() } }
+          : request.path.endsWith('/duplicate_contacts/merge')
+            ? { message: 'Successfully Merged' }
+            : { matches: [{ id: ID }] },
+      );
       const result = await gateway(fetchImpl).callTool(tool.name, samples[tool.name] as never);
       expect(result.isError, `${tool.name}: ${result.content[0]!.text}`).toBeUndefined();
       for (const request of seen) {
@@ -293,5 +307,91 @@ describe('requests', () => {
       }
       if (tool.upstream.length > 0) expect(seen.length, tool.name).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('merging duplicate contacts and finishing contacts in a sequence', () => {
+  const DUP = '64b2f0c1a1b2c3d4e5f6bbbb';
+  const notFound = () => new Response(JSON.stringify({ error: 'not found' }), { status: 404, headers: { 'content-type': 'application/json' } });
+
+  /** An Apollo where both contacts exist until a merge, then the duplicate is gone (404). */
+  function apollo(options: { mergeMessage?: string; dupAfter?: 'gone' | 'deleted' | 'still' | 'missing' } = {}) {
+    let merged = false;
+    const seen: Array<{ method: string; path: string; query: URLSearchParams; body: unknown }> = [];
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const parsed = new URL(String(url));
+      const method = String(init?.method);
+      seen.push({ method, path: parsed.pathname, query: parsed.searchParams, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (parsed.pathname.endsWith('/duplicate_contacts/merge')) {
+        merged = true;
+        return json({ message: options.mergeMessage ?? 'Successfully Merged', deduplication_job_id: 'j1' });
+      }
+      const contactId = parsed.pathname.split('/').pop();
+      if (method === 'GET' && parsed.pathname.startsWith('/api/v1/contacts/')) {
+        if (options.dupAfter === 'missing' && contactId === DUP) return notFound();
+        if (merged && contactId === DUP) {
+          const after = options.dupAfter ?? 'gone';
+          if (after === 'gone') return notFound();
+          return json({ contact: { id: DUP, first_name: 'Jane', deleted: after === 'deleted' } });
+        }
+        return json({ contact: { id: contactId, first_name: 'Jane', email: 'jane@example.com' } });
+      }
+      if (parsed.pathname.endsWith('/remove_or_stop_contact_ids')) return json({ contacts: [{ id: ID }], num_contacts: 1 });
+      return notFound();
+    };
+    return { seen, fetchImpl };
+  }
+
+  it('reads every contact, merges one group, reads the duplicate again and gives it as it was', async () => {
+    const { seen, fetchImpl } = apollo();
+    const result = await gateway(fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] });
+    expect(result.isError, result.content[0]?.text).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({ merged: true, keepContactId: ID, deletedContactIds: [DUP], before: [{ id: DUP, first_name: 'Jane' }] });
+    expect(seen.map(r => `${r.method} ${r.path}`)).toEqual([
+      `GET /api/v1/contacts/${ID}`,
+      `GET /api/v1/contacts/${DUP}`,
+      'POST /api/v1/duplicate_contacts/merge',
+      `GET /api/v1/contacts/${DUP}`,
+    ]);
+    expect(seen[2]!.body).toEqual({ contacts: [{ master_contact_id: ID, duplicate_contact_ids: [DUP] }] });
+    // A duplicate Apollo marks deleted counts as gone too.
+    const marked = apollo({ dupAfter: 'deleted' });
+    expect((await gateway(marked.fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] })).structuredContent).toMatchObject({ merged: true });
+  });
+
+  it('says unknown when the duplicate is still there or the answer does not say merged', async () => {
+    for (const options of [{ dupAfter: 'still' as const }, { mergeMessage: 'Merge Scheduled' }]) {
+      const { fetchImpl } = apollo(options);
+      const result = await gateway(fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] });
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toMatchObject({ merged: 'unknown' });
+    }
+  });
+
+  it('refuses, and merges nothing, when a contact is missing or named twice', async () => {
+    const missing = apollo({ dupAfter: 'missing' });
+    expect((await gateway(missing.fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] })).isError).toBe(true);
+    expect(missing.seen.some(r => r.path.endsWith('/merge'))).toBe(false);
+    const twice = apollo();
+    for (const input of [{ keepContactId: ID, duplicateContactIds: [ID] }, { keepContactId: ID, duplicateContactIds: [DUP, DUP] }]) {
+      expect((await gateway(twice.fetchImpl).callTool('merge_contacts', input)).isError).toBe(true);
+    }
+    expect(twice.seen).toEqual([]);
+  });
+
+  it('finishes or stops contacts in one sequence, never removes them, and both are off when writes are off', async () => {
+    const { seen, fetchImpl } = apollo();
+    const result = await gateway(fetchImpl).callTool('finish_contacts_in_sequence', { sequenceId: SEQ, contactIds: [ID], mode: 'finish' });
+    expect(result.isError, result.content[0]?.text).toBeUndefined();
+    expect(seen[0]!.query.get('mode')).toBe('mark_as_finished');
+    expect(seen[0]!.query.getAll('emailer_campaign_ids[]')).toEqual([SEQ]);
+    await gateway(fetchImpl).callTool('finish_contacts_in_sequence', { sequenceId: SEQ, contactIds: [ID], mode: 'stop' });
+    expect(seen[1]!.query.get('mode')).toBe('stop');
+    expect((await gateway(fetchImpl).callTool('finish_contacts_in_sequence', { sequenceId: SEQ, contactIds: [ID], mode: 'remove' } as never)).isError).toBe(true);
+    const off = apollo();
+    expect((await gateway(off.fetchImpl, false).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] })).isError).toBe(true);
+    expect((await gateway(off.fetchImpl, false).callTool('finish_contacts_in_sequence', { sequenceId: SEQ, contactIds: [ID], mode: 'stop' })).isError).toBe(true);
+    expect(off.seen).toEqual([]);
   });
 });

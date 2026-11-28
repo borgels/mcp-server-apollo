@@ -7,7 +7,7 @@ enrichment (emails/phones), organization firmographics, and API usage stats.
 The server wraps Apollo's REST API with one account-level API key kept
 server-side. The MCP server's own tools are read-only; the embeddable gateway
 also covers the everyday CRM work (contacts, accounts, deals, tasks and
-sequence enrollment) behind a host policy, and never deletes anything.
+sequence enrollment) behind a host policy. The only tool that removes records is `merge_contacts`.
 
 This is an independent, unofficial project. It is not developed, endorsed or supported by Apollo.io.
 
@@ -130,12 +130,14 @@ const result = await gateway.callTool('search_contacts', { qKeywords: 'Jane' }, 
 | `create_deal`, `update_deal` | write | `POST /opportunities`, `PATCH /opportunities/{id}` |
 | `create_task`, `complete_task` | write | `POST /tasks`, `POST /tasks/{id}/complete` |
 | `add_contacts_to_sequence` | write (the sequence then sends email) | `POST /emailer_campaigns/{id}/add_contact_ids` |
+| `finish_contacts_in_sequence` | write | `POST /emailer_campaigns/remove_or_stop_contact_ids` with `mode` `mark_as_finished` or `stop`, one sequence, up to 100 contacts; never `remove`, which takes the contacts' progress in the sequence with it |
+| `merge_contacts` | destructive (cannot be undone) | `GET /contacts/{id}` for every contact, then `POST /duplicate_contacts/merge` with one group (the kept contact and up to 10 duplicates, so Apollo merges before it answers), then `GET /contacts/{id}` for each duplicate. `merged: true` only when the answer says `Successfully Merged` and every duplicate is gone (404, or marked deleted); otherwise `"unknown"`. The duplicates as they were come back in `before`. Apollo deletes the duplicates for good (with CRM deletion sync, there too); needs an admin key |
 
 The owner of a contact or an account changes only through `set_contact_owner`
 and `set_account_owner`; the create and update tools take no owner, so a host
 can allow everyday edits without allowing a move to another user.
 
-Nothing in the gateway deletes, merges, manages users or settings, or
+Apollo's API has no delete for contacts, accounts, deals or tasks; the only records the gateway removes are the duplicates of `merge_contacts`. Nothing manages users or settings, or
 reveals phone numbers (a reveal needs a public webhook that would receive
 personal data outside the host). An Apollo key can be scoped to selected
 endpoints or set as a master key, which reaches every endpoint; tools whose

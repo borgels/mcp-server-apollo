@@ -17,10 +17,15 @@ import { encodePathParam } from '../path-params.js';
  * before they leave, so nothing Apollo adds later (or a mailbox's sending
  * credentials) reaches the host.
  *
- * Left out on purpose: deleting anything, merging contacts, users, settings,
- * custom field definitions, mailbox settings, phone-number reveals (they
- * need a public webhook that receives personal data outside the host) and
- * bulk changes beyond 100 records. The MCP server's own tools
+ * Left out on purpose: users, settings, custom field definitions, mailbox
+ * settings, phone-number reveals (they need a public webhook that receives
+ * personal data outside the host) and bulk changes beyond 100 records.
+ * Apollo's API has no delete for contacts, accounts, deals or tasks. The one
+ * tool that removes records is merge_contacts, marked destructive: Apollo
+ * deletes the duplicates for good after moving their history to the contact
+ * that is kept. Taking contacts out of a sequence (finish_contacts_in_sequence)
+ * stops or finishes them; the mode that removes them, and with them their
+ * progress in the sequence, is left out. The MCP server's own tools
  * (src/tools/apollo.ts) are unchanged.
  */
 
@@ -31,7 +36,7 @@ export interface GatewayTool {
   name: string;
   title: string;
   description: string;
-  riskLevel: 'read' | 'write';
+  riskLevel: 'read' | 'write' | 'destructive';
   /** The first line of a successful result's text. */
   summary: string;
   upstream: readonly GatewayUpstream[];
@@ -1084,4 +1089,90 @@ export const GATEWAY_TOOLS: readonly GatewayTool[] = [
       };
     },
   },
+  {
+    name: 'finish_contacts_in_sequence',
+    title: 'Stop or finish contacts in a sequence',
+    description:
+      'Take up to 100 contacts out of the flow of one sequence: "finish" marks them as having finished it, "stop" halts their progress. Either way the sequence sends them nothing more, and what was already sent stays on the contact. Removing them from the sequence, which takes their progress with it, is not offered.',
+    riskLevel: 'write',
+    summary: 'Contacts stopped or finished in the sequence.',
+    upstream: [post('/api/v1/emailer_campaigns/remove_or_stop_contact_ids')],
+    input: {
+      sequenceId: pathId,
+      contactIds: ids(100),
+      mode: z.enum(['finish', 'stop']),
+    },
+    async run(client, input) {
+      const answer = asObject(
+        await client.post('/api/v1/emailer_campaigns/remove_or_stop_contact_ids', undefined, {
+          'emailer_campaign_ids[]': [String(input.sequenceId)],
+          'contact_ids[]': input.contactIds as string[],
+          mode: input.mode === 'finish' ? 'mark_as_finished' : 'stop',
+        }),
+      );
+      return {
+        mode: input.mode,
+        sequenceId: input.sequenceId,
+        contacts: listOf({ id: plain })(answer?.contacts) ?? [],
+        ...(typeof answer?.num_contacts === 'number' ? { numContacts: answer.num_contacts } : {}),
+      };
+    },
+  },
+  {
+    name: 'merge_contacts',
+    title: 'Merge duplicate contacts',
+    description:
+      'Merge up to 10 duplicate contacts into one contact that is kept. The kept contact keeps its own values and fills its empty fields from the duplicates, and gets their emails, phones, lists, sequences, tasks, notes, calls and activity; Apollo then deletes the duplicates for good, and their ids stop working. This cannot be undone, and with deletion sync to a CRM on, the duplicates may be deleted there too. Every contact is read first (the answer gives the duplicates as they were, in before), and the duplicates are read again after: merged is true only when Apollo no longer finds them, otherwise "unknown". Needs an admin key.',
+    riskLevel: 'destructive',
+    summary: 'Contact merge: see merged for the outcome.',
+    upstream: [get('/api/v1/contacts/{contact_id}'), post('/api/v1/duplicate_contacts/merge')],
+    input: {
+      keepContactId: pathId.describe('The contact to keep.'),
+      duplicateContactIds: z.array(pathId).min(1).max(10).describe('The duplicates to merge into it; Apollo deletes them.'),
+    },
+    async run(client, input) {
+      const keep = String(input.keepContactId);
+      const duplicates = (input.duplicateContactIds as string[]).map(String);
+      if (new Set([keep, ...duplicates]).size !== duplicates.length + 1) {
+        throw new Error('Each contact may be named once, and the kept contact is not one of the duplicates.');
+      }
+      // Every contact must be there, with the id asked for; the duplicates as they were go back in before.
+      const before: Json[] = [];
+      for (const contactId of [keep, ...duplicates]) {
+        const contact = one(await client.get(`/api/v1/contacts/${encodePathParam(contactId, 'contactId')}`), 'contact', CONTACT).contact;
+        if (asObject(contact)?.id !== contactId) {
+          throw new Error('Apollo did not answer with one of the contacts, so nothing was merged.');
+        }
+        if (contactId !== keep) before.push(contact as Json);
+      }
+      const answer = asObject(
+        await client.post('/api/v1/duplicate_contacts/merge', {
+          contacts: [{ master_contact_id: keep, duplicate_contact_ids: duplicates }],
+        }),
+      );
+      if (answer?.message !== 'Successfully Merged') {
+        return { merged: 'unknown', keepContactId: keep, before, note: MERGE_UNKNOWN };
+      }
+      for (const contactId of duplicates) {
+        if (!(await contactGone(client, contactId))) {
+          return { merged: 'unknown', keepContactId: keep, before, note: MERGE_UNKNOWN };
+        }
+      }
+      return { merged: true, keepContactId: keep, deletedContactIds: duplicates, before };
+    },
+  },
 ];
+
+/** The outcome of a merge is not shown; our own fixed note. */
+export const MERGE_UNKNOWN =
+  'Apollo did not show the merge as done (a duplicate is still there, or the answer did not say merged). Look the contacts up before trying again.';
+
+/** Whether Apollo no longer has the contact: a 404, or the contact marked deleted. Anything else is not gone. */
+async function contactGone(client: ApolloGatewayClient, contactId: string): Promise<boolean> {
+  try {
+    const answer = asObject(await client.get(`/api/v1/contacts/${encodePathParam(contactId, 'contactId')}`));
+    return asObject(answer?.contact)?.deleted === true;
+  } catch (error) {
+    return error instanceof ApolloAnswerError && error.status === 404;
+  }
+}
