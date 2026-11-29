@@ -316,13 +316,24 @@ describe('merging duplicate contacts and finishing contacts in a sequence', () =
 
   /** An Apollo where both contacts exist until a merge, then the duplicate is gone (404). */
   const NOT_SYNCED = { salesforce_id: null, salesforce_contact_id: null, salesforce_lead_id: null, hubspot_vid: null };
-  function apollo(options: { mergeMessage?: string; dupAfter?: 'gone' | 'deleted' | 'still' | 'missing'; dupExtra?: Record<string, unknown>; dupWithout?: string } = {}) {
+  function apollo(
+    options: {
+      mergeMessage?: string;
+      dupAfter?: 'gone' | 'deleted' | 'still' | 'missing';
+      dupExtra?: Record<string, unknown>;
+      dupWithout?: string;
+      keepExtra?: Record<string, unknown>;
+      keepWithout?: string;
+      delayMs?: number;
+    } = {},
+  ) {
     let merged = false;
     const seen: Array<{ method: string; path: string; query: URLSearchParams; body: unknown }> = [];
     const fetchImpl: typeof fetch = async (url, init) => {
       const parsed = new URL(String(url));
       const method = String(init?.method);
       seen.push({ method, path: parsed.pathname, query: parsed.searchParams, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (options.delayMs) await new Promise(resolve => setTimeout(resolve, options.delayMs));
       const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
       if (parsed.pathname.endsWith('/duplicate_contacts/merge')) {
         merged = true;
@@ -339,6 +350,8 @@ describe('merging duplicate contacts and finishing contacts in a sequence', () =
         const contact: Record<string, unknown> = { id: contactId, first_name: 'Jane', email: 'jane@example.com', ...NOT_SYNCED };
         if (contactId === DUP) Object.assign(contact, options.dupExtra ?? {});
         if (contactId === DUP && options.dupWithout) delete contact[options.dupWithout];
+        if (contactId === ID) Object.assign(contact, options.keepExtra ?? {});
+        if (contactId === ID && options.keepWithout) delete contact[options.keepWithout];
         return json({ contact });
       }
       if (parsed.pathname.endsWith('/remove_or_stop_contact_ids')) return json({ contacts: [{ id: ID }], num_contacts: 1 });
@@ -378,11 +391,49 @@ describe('merging duplicate contacts and finishing contacts in a sequence', () =
       expect((await gateway(fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] })).isError, JSON.stringify(options)).toBe(true);
       expect(seen.some(r => r.path.endsWith('/merge'))).toBe(false);
     }
+    // The kept contact is checked as well: a merge writes into it, and its CRM record can lose activity too.
+    for (const options of [{ keepExtra: { salesforce_id: '0031x000004AbCd' } }, { keepExtra: { hubspot_vid: '12345' } }, { keepWithout: 'salesforce_lead_id' }]) {
+      const { seen, fetchImpl } = apollo(options);
+      const result = await gateway(fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] });
+      expect(result.isError, JSON.stringify(options)).toBe(true);
+      expect(result.content[0]?.text).toMatch(/^Refused: a contact is synced to a CRM/);
+      expect(seen.map(r => `${r.method} ${r.path}`), JSON.stringify(options)).toEqual([`GET /api/v1/contacts/${ID}`]);
+    }
     // The CRM fields are only checked, never passed on in before.
     const ok = apollo({ dupExtra: { salesforce_id: '' } });
     const result = await gateway(ok.fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] });
     expect(result.structuredContent).toMatchObject({ merged: true });
     expect(JSON.stringify((result.structuredContent as { before: unknown }).before)).not.toContain('hubspot_vid');
+  });
+
+  it('runs merges one at a time: a second merge reads nothing until the first has finished', async () => {
+    const OTHER_KEEP = '64b2f0c1a1b2c3d4e5f6cccc';
+    const OTHER_DUP = '64b2f0c1a1b2c3d4e5f6dddd';
+    const { seen, fetchImpl } = apollo({ delayMs: 5 });
+    const instance = gateway(fetchImpl);
+    const [first, second] = await Promise.all([
+      instance.callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] }),
+      instance.callTool('merge_contacts', { keepContactId: OTHER_KEEP, duplicateContactIds: [OTHER_DUP] }),
+    ]);
+    expect(first.structuredContent).toMatchObject({ merged: true });
+    expect(second.isError, second.content[0]?.text).toBeUndefined();
+    expect(seen.map(r => `${r.method} ${r.path}`)).toEqual([
+      `GET /api/v1/contacts/${ID}`,
+      `GET /api/v1/contacts/${DUP}`,
+      'POST /api/v1/duplicate_contacts/merge',
+      `GET /api/v1/contacts/${DUP}`,
+      `GET /api/v1/contacts/${OTHER_KEEP}`,
+      `GET /api/v1/contacts/${OTHER_DUP}`,
+      'POST /api/v1/duplicate_contacts/merge',
+      `GET /api/v1/contacts/${OTHER_DUP}`,
+    ]);
+    // Merges on separate instances share the one queue in the process too.
+    const shared = apollo({ delayMs: 5 });
+    await Promise.all([
+      gateway(shared.fetchImpl).callTool('merge_contacts', { keepContactId: ID, duplicateContactIds: [DUP] }),
+      gateway(shared.fetchImpl).callTool('merge_contacts', { keepContactId: OTHER_KEEP, duplicateContactIds: [OTHER_DUP] }),
+    ]);
+    expect(shared.seen.slice(0, 4).map(r => r.path)).toEqual([`/api/v1/contacts/${ID}`, `/api/v1/contacts/${DUP}`, '/api/v1/duplicate_contacts/merge', `/api/v1/contacts/${DUP}`]);
   });
 
   it('says unknown when the duplicate is still there or the answer does not say merged', async () => {
