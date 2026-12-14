@@ -34,6 +34,11 @@ Uses `apollo_people_bulk_enrich`.
 
 Uses `apollo_credit_usage`.
 
+**"How does the pipeline look?"** *(embedded)*
+> 14 open deals for 412,500 USD: Qualify 6 (98,000), Meeting 5 (189,500), Proposal 3 (125,000). Won this month: 2 for 61,000.
+
+Uses `pipeline_by_stage` in the gateway.
+
 **"Add the three contacts from today's meeting to the 'Q1 follow-up' sequence."** *(embedded, writes on)*
 > Added to Q1 follow-up, sending from sales@northwind.example. The sequence then sends its emails on its own schedule.
 

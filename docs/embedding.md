@@ -43,6 +43,7 @@ const result = await gateway.callTool('search_contacts', { qKeywords: 'Jane' }, 
 | `list_users` | read (master key) | `GET /users/search` |
 | `list_email_accounts` | read | `GET /email_accounts` |
 | `list_stages` | read | `GET /contact_stages`, `/account_stages`, `/opportunity_stages` |
+| `pipeline_by_stage` | read, fixed answer form (`outputSchema`) | `GET /opportunity_stages`, then `GET /opportunities/search` for open deals (up to 5 pages of 100) and for deals closed this month (up to 2 pages). Open deals by stage in one currency, won this month; without `pipelineId` the pipeline with the most open deals; `pipeline` is null (Apollo gives no pipeline names) |
 | `create_contact`, `update_contact` | write | `POST /contacts`, `PATCH /contacts/{id}` |
 | `set_contact_stage`, `set_contact_owner` | write | `POST /contacts/update_stages`, `/contacts/update_owners` |
 | `create_account`, `update_account`, `set_account_owner` | write | `POST /accounts`, `PATCH /accounts/{id}`, `POST /accounts/update_owners` |
