@@ -2,7 +2,7 @@
 import { Ajv } from 'ajv';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apolloGatewayTools, apolloToolCatalog, createApolloGateway } from '../src/gateway.js';
-import { monthOf, pipelineByStageOutput, todayInDenmark } from '../src/apollo/pipeline.js';
+import { addDays, dateInDenmark, monthOf, pipelineByStageOutput, todayInDenmark } from '../src/apollo/pipeline.js';
 
 const TOKEN = 'qqqqwwwwzzzzxxxx1';
 const P1 = '64b2f0c1a1b2c3d4e5f60001';
@@ -26,8 +26,8 @@ const STAGES = [
   stage('s-meeting', 'Møde', 1, P1),
   stage('s-won', 'Vundet', 3, P1, { is_closed: true, is_won: true }),
   stage('s-lost', 'Tabt', 4, P1, { is_closed: true }),
-  stage('s2-a', 'Fornyelse', 0, P2),
 ];
+const TWO_PIPELINES = [...STAGES, stage('s2-a', 'Fornyelse', 0, P2)];
 
 const usd = { name: 'US Dollar', iso_code: 'USD', symbol: '$' };
 const dkk = { name: 'Danish Krone', iso_code: 'DKK', symbol: 'kr.' };
@@ -128,8 +128,8 @@ describe('pipeline_by_stage', () => {
     // Nothing of a deal leaves but the sums.
     expect(JSON.stringify(data)).not.toMatch(/Opdigtet|acc|owner/);
     const wonQuery = seen.find(query => query.get('opportunity_is_closed') === 'true')!;
-    expect(wonQuery.get('opportunity_close_date_range[min]')).toBe('2026-12-01');
-    expect(wonQuery.get('opportunity_close_date_range[max]')).toBe('2026-12-31');
+    expect(wonQuery.get('opportunity_close_date_range[min]')).toBe('2026-11-30');
+    expect(wonQuery.get('opportunity_close_date_range[max]')).toBe('2027-01-01');
     expect(seen.find(query => query.get('opportunity_is_closed') === 'false')!.get('per_page')).toBe('100');
   });
 
@@ -167,15 +167,30 @@ describe('pipeline_by_stage', () => {
     expect(seen.filter(query => query.get('opportunity_is_closed') === 'false')).toHaveLength(5);
   });
 
-  it('uses the pipeline with the most open deals, or the one asked for, and refuses an unknown one', async () => {
+  it('uses the pipeline asked for, asks for one when there are several, and refuses an unknown one', async () => {
     const open = [[deal('s2-a', 1), deal('s2-a', 2), deal('s-qualify', 50)]];
-    const busiest = await call({ open });
-    expect(busiest.data.stages).toEqual([{ name: 'Fornyelse', amount: 3, count: 2 }]);
-    expect(busiest.data.totals).toEqual({ amount: 3, count: 2 });
-    const asked = await call({ open }, { pipelineId: P1 });
+    const none = await call({ stages: TWO_PIPELINES, open });
+    expect(none.result.isError).toBe(true);
+    expect(none.result.content[0]!.text).toMatch(/pipelineId/);
+    const asked = await call({ stages: TWO_PIPELINES, open }, { pipelineId: P1 });
     expect(asked.data.totals).toEqual({ amount: 50, count: 1 });
+    const other = await call({ stages: TWO_PIPELINES, open }, { pipelineId: P2 });
+    expect(other.data.stages).toEqual([{ name: 'Fornyelse', amount: 3, count: 2 }]);
     const unknown = await call({ open }, { pipelineId: '64b2f0c1a1b2c3d4e5f6ffff' });
     expect(unknown.result.isError).toBe(true);
+  });
+
+  it('counts a win by its close date in Danish time', async () => {
+    const { data } = await call({
+      won: [
+        [
+          deal('s-won', 100, { is_closed: true, is_won: true, closed_date: '2026-11-30T23:30:00Z' }),
+          deal('s-won', 200, { is_closed: true, is_won: true, closed_date: '2026-12-31T23:30:00Z' }),
+          deal('s-won', 400, { is_closed: true, is_won: true, closed_date: '2026-12-31' }),
+        ],
+      ],
+    });
+    expect(data.wonThisMonth).toEqual({ amount: 500, count: 2 });
   });
 
   it('keeps at most 12 stages, with null names where Apollo gives none', async () => {
@@ -189,5 +204,10 @@ describe('pipeline_by_stage', () => {
   it('counts dates in Denmark', () => {
     expect(todayInDenmark(new Date('2026-12-31T23:30:00Z'))).toBe('2027-01-01');
     expect(monthOf('2028-02-10')).toEqual({ from: '2028-02-01', to: '2028-02-29' });
+    expect(addDays('2026-12-31', 1)).toBe('2027-01-01');
+    expect(addDays('2026-03-01', -1)).toBe('2026-02-28');
+    expect(dateInDenmark('2026-06-30T22:15:00.000+00:00')).toBe('2026-07-01');
+    expect(dateInDenmark('2026-12-03T00:00:00.000+00:00')).toBe('2026-12-03');
+    expect(dateInDenmark('soon')).toBeNull();
   });
 });

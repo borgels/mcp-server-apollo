@@ -4,9 +4,9 @@
  * (GET /api/v1/opportunity_stages) and deals (GET /api/v1/opportunities/search); only the sums, counts and the stage
  * names leave the server, never a deal, an account or an owner.
  *
- * Apollo's API gives no pipeline names and does not say which pipeline is the default, so `pipeline` is always null,
- * and without a pipelineId the pipeline with the most open deals read is used (the first in Apollo's stage list on a
- * tie). Amounts are summed in whole cents per currency, never across currencies.
+ * Apollo's API gives no pipeline names and does not say which pipeline is the default, so `pipeline` is always null.
+ * Without a pipelineId the only pipeline is used; with several, the server does not guess and asks for a pipelineId.
+ * Amounts are summed in whole cents per currency, never across currencies.
  */
 
 /** Deals per page (Apollo's most) and pages read per query: more than that makes the answer incomplete. */
@@ -17,7 +17,8 @@ export const PIPELINE_WON_PAGES = 2;
 export const PIPELINE_MAX_STAGES = 12;
 
 const TIME_ZONE = 'Europe/Copenhagen';
-const DATE = /^\d{4}-\d{2}-\d{2}/;
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_TIME = /^\d{4}-\d{2}-\d{2}T/;
 
 type Json = Record<string, unknown>;
 
@@ -100,13 +101,28 @@ export function dealFrom(raw: unknown): PipelineDeal | undefined {
     currency: currencyOf(deal.currency),
     isClosed: flag(deal.is_closed),
     isWon: flag(deal.is_won),
-    closedDate: closed !== null && DATE.test(closed) ? closed.slice(0, 10) : null,
+    closedDate: closed === null ? null : dateInDenmark(closed),
   };
 }
 
 /** Today in Denmark as YYYY-MM-DD. */
 export function todayInDenmark(now: Date = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+}
+
+/** A close date as YYYY-MM-DD in Denmark: a date as given, a timestamp converted to Danish time; anything else null. */
+export function dateInDenmark(value: string): string | null {
+  const trimmed = value.trim();
+  if (DATE_ONLY.test(trimmed)) return trimmed;
+  if (!DATE_TIME.test(trimmed)) return null;
+  const instant = new Date(trimmed);
+  return Number.isNaN(instant.getTime()) ? null : todayInDenmark(instant);
+}
+
+/** A YYYY-MM-DD date moved by a number of days. */
+export function addDays(date: string, days: number): string {
+  const [year, month, day] = date.split('-').map(Number) as [number, number, number];
+  return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
 }
 
 /** The first and last day of the month of a YYYY-MM-DD date. */
@@ -132,6 +148,13 @@ function pipelinesOf(stages: readonly PipelineStage[]): Array<string | null> {
   const seen: Array<string | null> = [];
   for (const stage of stages) if (!seen.includes(stage.pipelineId)) seen.push(stage.pipelineId);
   return seen;
+}
+
+/** Thrown without a pipelineId when Apollo has several pipelines: the server does not guess which one is meant. */
+export class PipelineNeededError extends Error {
+  constructor() {
+    super('Apollo has several pipelines and does not say which is the default. Give pipelineId: apollo_list_stages with kind "deal" shows the stages of each pipeline with its opportunity_pipeline_id.');
+  }
 }
 
 /** Thrown for a pipelineId that none of Apollo's deal stages belongs to. */
@@ -167,9 +190,7 @@ export function pipelineByStage(input: PipelineInput): PipelineByStage {
   } else if (single) {
     chosen = pipelines[0] ?? null;
   } else {
-    const counts = pipelines.map(pipeline => open.filter(deal => pipelineOf(deal) === pipeline).length);
-    const best = Math.max(...counts);
-    chosen = pipelines[counts.indexOf(best)] ?? null;
+    throw new PipelineNeededError();
   }
   // A deal whose pipeline Apollo does not show belongs to the only pipeline there is, never to one of several.
   const inPipeline = (deal: PipelineDeal): boolean => {

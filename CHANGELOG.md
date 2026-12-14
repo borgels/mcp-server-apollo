@@ -10,8 +10,9 @@
   deals marked won with a close date in the current calendar month (Denmark).
   Amounts are summed in whole cents in one currency, the one most deals have;
   open deals in another currency, or without one, are counted in
-  `notInCurrency`. Without `pipelineId` it uses the pipeline with the most
-  open deals, since Apollo's API does not say which one is the default;
+  `notInCurrency`. Without `pipelineId` it uses the only pipeline; with several
+  it asks for a `pipelineId`, since Apollo's API does not say which one is
+  the default. Close dates given as a timestamp are counted in Danish time;
   `pipeline` is always null, since the API gives no pipeline names. Reads at
   most 500 open and 200 won deals; `complete` is false beyond that. Only sums,
   counts and stage names leave the server.
