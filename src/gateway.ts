@@ -66,6 +66,12 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
+  /**
+   * The fixed form of the tool's answer (MCP outputSchema), as JSON Schema with an object root, on the tools whose
+   * answer the server composes itself (pipeline_by_stage). A successful call returns its data as `structuredContent`
+   * in this form. Absent on the tools that pass Apollo's records on.
+   */
+  outputSchema?: GatewayJsonObject;
 }
 
 /**
@@ -109,6 +115,8 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: GatewayReadonlyJsonValue };
+  /** The fixed form of the tool's answer, when it has one (see GatewayToolDefinition.outputSchema). */
+  readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
   /** Every Apollo request the tool may make. Empty for a tool that does not call Apollo. */
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
@@ -175,6 +183,7 @@ function definition(tool: GatewayTool): GatewayToolDefinition {
     riskLevel: tool.riskLevel,
     enabledByDefault: tool.riskLevel === 'read',
     inputSchema: toJsonSchema(SCHEMAS.get(`${TOOL_PREFIX}${tool.name}`)!),
+    ...(tool.outputSchema ? { outputSchema: structuredClone(tool.outputSchema) as GatewayJsonObject } : {}),
   };
 }
 
@@ -345,7 +354,11 @@ function buildApolloGateway(options: ApolloGatewayOptions, apiKey: string, redac
       // an error, which a caller might retry and so make twice.
       await bestEffortAudit({ tool: name, action: 'finish', target, status: 'ok' });
       // Twice: the second pass, the last step, also covers what the first inserted (the depth placeholder).
-      return jsonResult(tool.summary, redactDeep(redactDeep(data, redactor), redactor));
+      const redacted = redactDeep(redactDeep(data, redactor), redactor);
+      // A fixed answer form holds only sums, counts and names: a value that redaction had to change would break the
+      // form (a number turned into a placeholder), so that answer is withheld as a whole.
+      if (tool.outputSchema && JSON.stringify(redacted) !== JSON.stringify(data)) return withheldResult();
+      return jsonResult(tool.summary, redacted);
     } catch (error) {
       return errorResult(redactText(error instanceof Error ? error.message : String(error), redactor), failureMetadata(error));
     }

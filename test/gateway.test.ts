@@ -273,6 +273,7 @@ describe('requests', () => {
       list_users: {},
       list_email_accounts: {},
       list_stages: { kind: 'contact' },
+      pipeline_by_stage: {},
       create_contact: { firstName: 'Jane' },
       update_contact: { contactId: ID, title: 'CEO' },
       set_contact_stage: { contactIds: [ID], contactStageId: 's1' },

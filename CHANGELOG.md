@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.0 (2026-12-14)
+
+- Gateway: new read tool `pipeline_by_stage` with a fixed answer form
+  (`outputSchema` in the definition and the catalog, `structuredContent` in the
+  answer, the same JSON in the text). The open deals (not won or lost) of one
+  pipeline by stage, in the pipeline's own stage order (`display_order`) with
+  empty stages, at most 12; `totals` over every open deal; `wonThisMonth`:
+  deals marked won with a close date in the current calendar month (Denmark).
+  Amounts are summed in whole cents in one currency, the one most deals have;
+  open deals in another currency, or without one, are counted in
+  `notInCurrency`. Without `pipelineId` it uses the only pipeline; with several
+  it asks for a `pipelineId`, since Apollo's API does not say which one is
+  the default. Close dates given as a timestamp are counted in Danish time;
+  `pipeline` is always null, since the API gives no pipeline names. Reads at
+  most 500 open and 200 won deals; `complete` is false beyond that. Only sums,
+  counts and stage names leave the server.
+- An answer in a fixed form that redaction would have to change (a sum that
+  shares a piece of the API key) is withheld as a whole, so the form never
+  breaks.
+- `GatewayToolDefinition` and `GatewayToolCatalogEntry` have an optional
+  `outputSchema`.
+
 ## 0.5.1 (2026-11-30)
 
 - CI and publish workflows check out the code with `persist-credentials: false`,
