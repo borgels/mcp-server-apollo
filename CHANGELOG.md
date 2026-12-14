@@ -16,6 +16,9 @@
   `pipeline` is always null, since the API gives no pipeline names. Reads at
   most 500 open and 200 won deals; `complete` is false beyond that. Only sums,
   counts and stage names leave the server.
+- An answer in a fixed form that redaction would have to change (a sum that
+  shares a piece of the API key) is withheld as a whole, so the form never
+  breaks.
 - `GatewayToolDefinition` and `GatewayToolCatalogEntry` have an optional
   `outputSchema`.
 

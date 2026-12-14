@@ -180,6 +180,24 @@ describe('pipeline_by_stage', () => {
     expect(unknown.result.isError).toBe(true);
   });
 
+  it('withholds the whole answer rather than break its form when a sum shares a piece of the key', async () => {
+    const key = 'qqqq987654zzzzxx1';
+    const fetchImpl: typeof fetch = async url => {
+      const parsed = new URL(String(url));
+      const body =
+        parsed.pathname === '/api/v1/opportunity_stages'
+          ? { opportunity_stages: STAGES }
+          : parsed.searchParams.get('opportunity_is_closed') === 'true'
+            ? { opportunities: [], pagination: { page: 1, total_pages: 1 } }
+            : { opportunities: [deal('s-qualify', 987654)], pagination: { page: 1, total_pages: 1 } };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    const gateway = createApolloGateway({ apiKey: key, fetchImpl });
+    const result = (await gateway.callTool('pipeline_by_stage', {} as never)) as { isError?: boolean; structuredContent?: unknown };
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toBeUndefined();
+  });
+
   it('counts a win by its close date in Danish time', async () => {
     const { data } = await call({
       won: [

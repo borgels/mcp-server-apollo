@@ -354,7 +354,11 @@ function buildApolloGateway(options: ApolloGatewayOptions, apiKey: string, redac
       // an error, which a caller might retry and so make twice.
       await bestEffortAudit({ tool: name, action: 'finish', target, status: 'ok' });
       // Twice: the second pass, the last step, also covers what the first inserted (the depth placeholder).
-      return jsonResult(tool.summary, redactDeep(redactDeep(data, redactor), redactor));
+      const redacted = redactDeep(redactDeep(data, redactor), redactor);
+      // A fixed answer form holds only sums, counts and names: a value that redaction had to change would break the
+      // form (a number turned into a placeholder), so that answer is withheld as a whole.
+      if (tool.outputSchema && JSON.stringify(redacted) !== JSON.stringify(data)) return withheldResult();
+      return jsonResult(tool.summary, redacted);
     } catch (error) {
       return errorResult(redactText(error instanceof Error ? error.message : String(error), redactor), failureMetadata(error));
     }
